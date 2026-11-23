@@ -57,3 +57,19 @@ target/
 
 # PyCharm
 .idea
+# Local Python virtual environments
+.venv/
+venv/
+
+# Raw MEPS source files
+get_meps_data/h181.csv
+get_meps_data/h192.csv
+
+# Unused generated MEPS datasets
+datasets/meps_19_reg.csv
+datasets/meps_20_reg.csv
+
+
+# Intermediate experiment backups
+results/results_backup_*.csv
+results/results_full_*.csv

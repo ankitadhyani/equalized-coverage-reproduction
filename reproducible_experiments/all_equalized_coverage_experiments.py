@@ -15,7 +15,7 @@ dataset_names = ["meps_21"]
 test_ratio_vec = [0.2]
                 
 # vector of random seeds
-random_state_train_test = np.arange(40)
+random_state_train_test = list(range(40))
 
 for test_method_id in range(len(test_methods)):
     for random_state_train_test_id in range(len(random_state_train_test)):

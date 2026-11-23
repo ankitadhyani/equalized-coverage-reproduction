@@ -5,7 +5,9 @@ import os
 import torch
 import random
 import numpy as np
-np.warnings.filterwarnings('ignore')
+import warnings
+
+warnings.filterwarnings('ignore')
 
 from datasets import datasets
 from sklearn.preprocessing import StandardScaler
@@ -41,7 +43,7 @@ def append_statistics(coverage_sample,
     
     for group_id in range(len(dataset_name_group)):
         
-        coverage = (coverage_sample[group_id]).astype(np.float)
+        coverage = (coverage_sample[group_id]).astype(float)
         length = length_sample[group_id]
         
         for i in range(len(coverage)):
@@ -62,15 +64,8 @@ def run_equalized_coverage_experiment(dataset_name, method, seed, save_to_csv=Tr
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
     
-    if os.path.isdir('/scratch'):
-        local_machine = 0
-    else:
-        local_machine = 1
-        
-    if local_machine:
-        dataset_base_path = '/Users/romano/mydata/regression_data/'
-    else:
-        dataset_base_path = '/scratch/users/yromano/data/regression_data/'
+    # Dataset directory relative to the repository root
+    dataset_base_path = 'datasets/'
         
     # desired miscoverage error
     alpha = 0.1

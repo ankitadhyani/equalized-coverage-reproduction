@@ -4,10 +4,10 @@ import torch
 import numpy as np
 from cqr import torch_models
 from functools import partial
-from cqr import tune_params_cv
+
 from nonconformist.cp import IcpRegressor
 from nonconformist.base import RegressorAdapter
-from skgarden import RandomForestQuantileRegressor
+
 
 if torch.cuda.is_available():
     device = "cuda:0"
@@ -194,8 +194,8 @@ def compute_coverage_per_sample(y_test,y_lower,y_upper,significance,name="",x_te
         category_map = np.array([condition((x_test[i, :], y_test[i])) for i in range(y_test.size)])
         categories = np.unique(category_map)
         
-        coverage = np.empty(len(categories), dtype=np.object)
-        length = np.empty(len(categories), dtype=np.object)
+        coverage = np.empty(len(categories), dtype=object)
+        length = np.empty(len(categories), dtype=object)
         
         cnt = 0
         
@@ -534,6 +534,9 @@ class QuantileForestRegressorAdapter(RegressorAdapter):
         self.quantiles = quantiles
         self.cv_quantiles = self.quantiles
         self.params = params
+
+        from skgarden import RandomForestQuantileRegressor
+        
         self.rfqr = RandomForestQuantileRegressor(random_state=params["random_state"],
                                                   min_samples_leaf=params["min_samples_leaf"],
                                                   n_estimators=params["n_estimators"],
@@ -549,6 +552,9 @@ class QuantileForestRegressorAdapter(RegressorAdapter):
         y : numpy array of training labels (n)
 
         """
+
+        from cqr import tune_params_cv
+        
         if self.params["CV"]:
             target_coverage = self.quantiles[1] - self.quantiles[0]
             coverage_factor = self.params["coverage_factor"]

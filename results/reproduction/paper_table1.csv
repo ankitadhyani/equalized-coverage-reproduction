@@ -1,0 +1,13 @@
+method,name,paper_coverage,paper_length
+Marginal Conformal Neural Network,meps_21_non_white,0.920,2.907
+Marginal Conformal Neural Network,meps_21_white,0.871,2.907
+Conditional Conformal Neural Network (groupwise),meps_21_non_white,0.903,2.764
+Conditional Conformal Neural Network (groupwise),meps_21_white,0.901,3.182
+Conditional Conformal Neural Network (joint),meps_21_non_white,0.904,2.738
+Conditional Conformal Neural Network (joint),meps_21_white,0.902,3.150
+Marginal CQR Neural Network,meps_21_non_white,0.905,2.530
+Marginal CQR Neural Network,meps_21_white,0.894,3.081
+Conditional CQR Neural Network (groupwise),meps_21_non_white,0.904,2.567
+Conditional CQR Neural Network (groupwise),meps_21_white,0.900,3.203
+Conditional CQR Neural Network (joint),meps_21_non_white,0.902,2.527
+Conditional CQR Neural Network (joint),meps_21_white,0.901,3.102
