@@ -73,3 +73,6 @@ datasets/meps_20_reg.csv
 # Intermediate experiment backups
 results/results_backup_*.csv
 results/results_full_*.csv
+
+# Independent calibration experiment outputs and checkpoints
+results/reproduction/independent_calibration_results/
