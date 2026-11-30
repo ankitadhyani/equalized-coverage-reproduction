@@ -1,13 +1,18 @@
-"""Controlled synthetic experiments for the equalized-coverage project.
+"""Synthetic equalized-coverage experiments using independent calibration.
 
 Run from the repository root:
     python -m reproducible_experiments.synthetic_simulation
 
-The six methods and neural-network adapters are reused from the project code.
+This version preserves the original six methods, six scenarios, 40 repetitions,
+data split, neural-network architecture, and training hyperparameters.
+
+New outputs are written to results/synthetic_independent/ so the previous
+authors-helper results are not overwritten. Completed repetitions are saved
+incrementally and skipped on a subsequent run.
 """
 from __future__ import annotations
 
-import os
+import json
 import random
 from pathlib import Path
 
@@ -18,11 +23,19 @@ from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 
 from cqr import helper
-from nonconformist.nc import RegressorNc, SignErrorErrFunc, QuantileRegAsymmetricErrFunc
+from nonconformist.icp import IcpRegressor
+from nonconformist.nc import (
+    RegressorNc,
+    SignErrorErrFunc,
+    QuantileRegAsymmetricErrFunc,
+)
+from independent_calibration.calibration import calibrate, predict_intervals
 
 
-# Design choices required because the interim report does not specify these values.
-N_SAMPLES = 15_656  # Match the MEPS sample size for scale comparability.
+# ---------------------------------------------------------------------------
+# Experiment design: intentionally unchanged from the original script.
+# ---------------------------------------------------------------------------
+N_SAMPLES = 15_656
 N_PREDICTORS = 5
 N_REPETITIONS = 40
 TEST_SIZE = 0.20
@@ -37,9 +50,21 @@ WEIGHT_DECAY = 1e-6
 CV_TEST_RATIO = 0.1
 CV_RANDOM_STATE = 1
 
-# Fixed nonlinear regression function. A is deliberately not part of f(X);
-# it is appended to the model input so models can use the group indicator.
+DEFAULT_OUTPUT_DIR = "results/synthetic_independent"
+IMPLEMENTATION = "independent_asymmetric_two_tail_v1"
+
+METHODS = [
+    "Marginal CP",
+    "Conditional CP (joint)",
+    "Conditional CP (groupwise)",
+    "Marginal CQR",
+    "Conditional CQR (joint)",
+    "Conditional CQR (groupwise)",
+]
+
+
 def regression_function(x: np.ndarray) -> np.ndarray:
+    """Fixed nonlinear signal; group A is not part of the true regression."""
     return (
         2.0 * np.sin(np.pi * x[:, 0])
         + np.square(x[:, 1])
@@ -75,18 +100,13 @@ def generate_synthetic_data(
     sigma = np.where(a == 0, sigma_0, sigma_1)
     y = mean + sigma * rng.normal(size=n_samples)
 
-    # Group label is the final predictor, matching the repository's
-    # condition convention (condition checks the final feature).
+    # Group label is the final feature so the fitted model can use it.
     x = np.column_stack([x_base, a.astype(float)])
     return x.astype(np.float32), y.astype(np.float32), a
 
 
-def group_condition(example) -> int:
-    """Recover group A from the final, standardized input feature."""
-    return int(example[0][-1] > 0)
-
-
-def make_model(model_type: str, input_dim: int):
+def make_icp(model_type: str, input_dim: int) -> IcpRegressor:
+    """Create the authors' base neural-network adapter without author calibration."""
     common = dict(
         model=None,
         fit_params=None,
@@ -102,16 +122,21 @@ def make_model(model_type: str, input_dim: int):
         random_state=CV_RANDOM_STATE,
     )
     if model_type == "cp":
-        estimator = helper.MSENet_RegressorAdapter(**common)
-        return RegressorNc(estimator, SignErrorErrFunc())
-    if model_type == "cqr":
-        estimator = helper.AllQNet_RegressorAdapter(
+        adapter = helper.MSENet_RegressorAdapter(**common)
+        error_function = SignErrorErrFunc()
+    elif model_type == "cqr":
+        adapter = helper.AllQNet_RegressorAdapter(
             **common,
             quantiles=QUANTILES,
             use_rearrangement=False,
         )
-        return RegressorNc(estimator, QuantileRegAsymmetricErrFunc())
-    raise ValueError("model_type must be 'cp' or 'cqr'")
+        error_function = QuantileRegAsymmetricErrFunc()
+    else:
+        raise ValueError("model_type must be 'cp' or 'cqr'")
+
+    # IcpRegressor supplies the repository's established fit/predict interface.
+    # We intentionally do not call .calibrate() or .predict() on this object.
+    return IcpRegressor(RegressorNc(adapter, error_function))
 
 
 def split_and_scale(x, y, a, seed):
@@ -136,20 +161,135 @@ def split_and_scale(x, y, a, seed):
     x_test = scaler.transform(x[test_idx]).astype(np.float32)
     y_dev = y[dev_idx]
     y_test = y[test_idx]
+    a_dev = a[dev_idx]
     a_test = a[test_idx]
 
     return (
-        x_dev, y_dev, x_test, y_test, a_test,
+        x_dev, y_dev, a_dev,
+        x_test, y_test, a_test,
         proper_local, cal_local,
     )
 
 
-def evaluate_by_group(y_test, lower, upper, a_test, scenario_type, scenario,
-                      repetition, method):
+def prediction_endpoints(model, x, model_type):
+    """Return 1-D initial lower/upper endpoints from a fitted base model."""
+    raw = np.asarray(model.predict(x))
+    if model_type == "cp":
+        mu = np.squeeze(raw)
+        if mu.ndim == 0:
+            mu = mu.reshape(1)
+        if mu.ndim != 1:
+            raise ValueError(f"Unexpected CP prediction shape: {raw.shape}")
+        return mu.astype(float), mu.astype(float)
+
+    if raw.ndim != 2 or raw.shape[1] < 2:
+        raise ValueError(f"Unexpected CQR prediction shape: {raw.shape}")
+    lower = raw[:, 0].astype(float)
+    upper = raw[:, -1].astype(float)
+    if np.any(lower > upper):
+        raise ValueError("CQR model returned lower endpoints above upper endpoints.")
+    return lower, upper
+
+
+def fit_pooled_model(model_type, input_dim, x_dev, y_dev, idx_proper):
+    """Fit one model on all proper-training observations."""
+    icp = make_icp(model_type, input_dim)
+    icp.fit(x_dev[idx_proper], y_dev[idx_proper])
+    return icp.nc_function.model
+
+
+def fit_groupwise_models(model_type, input_dim, x_dev, y_dev, a_dev, idx_proper):
+    """Fit one model per group, using only that group's proper-training rows."""
+    models = {}
+    for group in (0, 1):
+        rows = idx_proper[a_dev[idx_proper] == group]
+        if rows.size == 0:
+            raise ValueError(f"No proper-training observations for group {group}.")
+        icp = make_icp(model_type, input_dim)
+        icp.fit(x_dev[rows], y_dev[rows])
+        models[group] = icp.nc_function.model
+    return models
+
+
+def predict_groupwise(models, x, a, model_type):
+    """Predict each observation using the model trained for its group."""
+    lower = np.empty(len(x), dtype=float)
+    upper = np.empty(len(x), dtype=float)
+    for group in (0, 1):
+        mask = a == group
+        if not np.any(mask):
+            continue
+        lo, hi = prediction_endpoints(models[group], x[mask], model_type)
+        lower[mask] = lo
+        upper[mask] = hi
+    return lower, upper
+
+
+def run_independent_method(
+    method,
+    model_type,
+    conditional,
+    groupwise,
+    x_dev,
+    y_dev,
+    a_dev,
+    x_test,
+    a_test,
+    idx_proper,
+    idx_cal,
+    input_dim,
+):
+    """Fit the appropriate base model(s), calibrate independently, and predict."""
+    if groupwise:
+        models = fit_groupwise_models(
+            model_type, input_dim, x_dev, y_dev, a_dev, idx_proper
+        )
+        cal_lower, cal_upper = predict_groupwise(
+            models, x_dev[idx_cal], a_dev[idx_cal], model_type
+        )
+        test_lower, test_upper = predict_groupwise(
+            models, x_test, a_test, model_type
+        )
+    else:
+        model = fit_pooled_model(
+            model_type, input_dim, x_dev, y_dev, idx_proper
+        )
+        cal_lower, cal_upper = prediction_endpoints(
+            model, x_dev[idx_cal], model_type
+        )
+        test_lower, test_upper = prediction_endpoints(
+            model, x_test, model_type
+        )
+
+    # Marginal methods pool all calibration observations.
+    # Both joint and groupwise conditional methods calibrate within A=0/1.
+    corrections = calibrate(
+        y_cal=y_dev[idx_cal],
+        lower_cal=cal_lower,
+        upper_cal=cal_upper,
+        group_cal=a_dev[idx_cal] if conditional else None,
+        alpha=ALPHA,
+        conditional=conditional,
+    )
+    lower, upper = predict_intervals(
+        lower_test=test_lower,
+        upper_test=test_upper,
+        group_test=a_test if conditional else None,
+        corrections=corrections,
+    )
+    return lower, upper, corrections
+
+
+def evaluate_by_group(
+    y_test, lower, upper, a_test, scenario_type, scenario, repetition, method
+):
     rows = []
     for group in (0, 1):
         mask = a_test == group
         n_group = int(mask.sum())
+        if n_group == 0:
+            raise ValueError(f"No test observations for group {group}.")
+
         lo = np.asarray(lower)[mask]
         hi = np.asarray(upper)[mask]
         yy = np.asarray(y_test)[mask]
@@ -157,8 +297,6 @@ def evaluate_by_group(y_test, lower, upper, a_test, scenario_type, scenario,
         covered = (lo <= yy) & (yy <= hi)
         finite = np.isfinite(lo) & np.isfinite(hi)
         unbounded_count = int((~finite).sum())
-
-        # Empty finite intervals have zero length, as specified in the report.
         finite_widths = np.maximum(0.0, hi[finite] - lo[finite])
         finite_mean_width = (
             float(np.mean(finite_widths)) if finite_widths.size else np.nan
@@ -168,13 +306,14 @@ def evaluate_by_group(y_test, lower, upper, a_test, scenario_type, scenario,
         )
 
         rows.append({
+            "implementation": IMPLEMENTATION,
             "scenario_type": scenario_type,
             "scenario": scenario,
             "repetition": repetition,
             "method": method,
             "group": group,
             "n_test": n_group,
-            "coverage": float(np.mean(covered)) if n_group else np.nan,
+            "coverage": float(np.mean(covered)),
             "finite_mean_width": finite_mean_width,
             "overall_mean_width": overall_mean_width,
             "finite_interval_count": int(finite.sum()),
@@ -183,18 +322,14 @@ def evaluate_by_group(y_test, lower, upper, a_test, scenario_type, scenario,
     return rows
 
 
-METHODS = [
-    "Marginal CP",
-    "Conditional CP (joint)",
-    "Conditional CP (groupwise)",
-    "Marginal CQR",
-    "Conditional CQR (joint)",
-    "Conditional CQR (groupwise)",
-]
-
-
-def run_one_repetition(scenario_type, scenario, repetition,
-                       group_1_proportion, sigma_0, sigma_1):
+def run_one_repetition(
+    scenario_type,
+    scenario,
+    repetition,
+    group_1_proportion,
+    sigma_0,
+    sigma_1,
+):
     set_seed(repetition)
     x, y, a = generate_synthetic_data(
         seed=repetition,
@@ -202,75 +337,45 @@ def run_one_repetition(scenario_type, scenario, repetition,
         sigma_0=sigma_0,
         sigma_1=sigma_1,
     )
-    (x_dev, y_dev, x_test, y_test, a_test,
-     idx_proper, idx_cal) = split_and_scale(x, y, a, repetition)
+    (
+        x_dev, y_dev, a_dev,
+        x_test, y_test, a_test,
+        idx_proper, idx_cal,
+    ) = split_and_scale(x, y, a, repetition)
 
-    results = []
     input_dim = x_dev.shape[1]
+    results = []
 
-    # Mean-regression CP: pooled model with pooled calibration.
-    nc = make_model("cp", input_dim)
-    lo, hi = helper.run_icp(
-        nc, x_dev, y_dev, x_test, idx_proper, idx_cal, ALPHA
-    )
-    results += evaluate_by_group(
-        y_test, lo, hi, a_test, scenario_type, scenario,
-        repetition, "Marginal CP"
-    )
+    # Preserve the original order of the six method configurations.
+    method_specs = [
+        ("Marginal CP", "cp", False, False),
+        ("Conditional CP (joint)", "cp", True, False),
+        ("Conditional CP (groupwise)", "cp", True, True),
+        ("Marginal CQR", "cqr", False, False),
+        ("Conditional CQR (joint)", "cqr", True, False),
+        ("Conditional CQR (groupwise)", "cqr", True, True),
+    ]
 
-    # Same pooled model-fitting design, but calibration is group-conditional.
-    nc = make_model("cp", input_dim)
-    lo, hi = helper.run_icp(
-        nc, x_dev, y_dev, x_test, idx_proper, idx_cal,
-        ALPHA, group_condition
-    )
-    results += evaluate_by_group(
-        y_test, lo, hi, a_test, scenario_type, scenario,
-        repetition, "Conditional CP (joint)"
-    )
-
-    # Separate mean models and separate group calibration.
-    cp_group_models = [make_model("cp", input_dim) for _ in (0, 1)]
-    lo, hi = helper.run_icp_sep(
-        cp_group_models, x_dev, y_dev, x_test, idx_proper,
-        idx_cal, ALPHA, group_condition
-    )
-    results += evaluate_by_group(
-        y_test, lo, hi, a_test, scenario_type, scenario,
-        repetition, "Conditional CP (groupwise)"
-    )
-
-    # Quantile-regression CQR: pooled model and pooled calibration.
-    nc = make_model("cqr", input_dim)
-    lo, hi = helper.run_icp(
-        nc, x_dev, y_dev, x_test, idx_proper, idx_cal, ALPHA
-    )
-    results += evaluate_by_group(
-        y_test, lo, hi, a_test, scenario_type, scenario,
-        repetition, "Marginal CQR"
-    )
-
-    # Pooled quantile model with group-conditional calibration.
-    nc = make_model("cqr", input_dim)
-    lo, hi = helper.run_icp(
-        nc, x_dev, y_dev, x_test, idx_proper, idx_cal,
-        ALPHA, group_condition
-    )
-    results += evaluate_by_group(
-        y_test, lo, hi, a_test, scenario_type, scenario,
-        repetition, "Conditional CQR (joint)"
-    )
-
-    # Separate quantile models and separate group calibration.
-    cqr_group_models = [make_model("cqr", input_dim) for _ in (0, 1)]
-    lo, hi = helper.run_icp_sep(
-        cqr_group_models, x_dev, y_dev, x_test, idx_proper,
-        idx_cal, ALPHA, group_condition
-    )
-    results += evaluate_by_group(
-        y_test, lo, hi, a_test, scenario_type, scenario,
-        repetition, "Conditional CQR (groupwise)"
-    )
+    for method, model_type, conditional, groupwise in method_specs:
+        print(f"  {method}", flush=True)
+        lower, upper, _ = run_independent_method(
+            method=method,
+            model_type=model_type,
+            conditional=conditional,
+            groupwise=groupwise,
+            x_dev=x_dev,
+            y_dev=y_dev,
+            a_dev=a_dev,
+            x_test=x_test,
+            a_test=a_test,
+            idx_proper=idx_proper,
+            idx_cal=idx_cal,
+            input_dim=input_dim,
+        )
+        results.extend(evaluate_by_group(
+            y_test, lower, upper, a_test,
+            scenario_type, scenario, repetition, method,
+        ))
 
     return results
 
@@ -296,37 +401,131 @@ def scenario_definitions():
     return scenarios
 
 
-def run_all_experiments(n_repetitions=N_REPETITIONS, output_dir="results/synthetic"):
+def _expected_keys(n_repetitions):
+    return {
+        (s["scenario_type"], s["scenario"], rep)
+        for s in scenario_definitions()
+        for rep in range(n_repetitions)
+    }
+
+
+def run_all_experiments(
+    n_repetitions=N_REPETITIONS,
+    output_dir=DEFAULT_OUTPUT_DIR,
+):
+    """Run or resume experiments, saving each completed repetition."""
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
+    raw_path = output_path / "synthetic_results_by_repetition.csv"
 
-    all_rows = []
-    scenarios = scenario_definitions()
+    config = {
+        "implementation": IMPLEMENTATION,
+        "n_samples": N_SAMPLES,
+        "n_predictors": N_PREDICTORS,
+        "n_repetitions": n_repetitions,
+        "test_size": TEST_SIZE,
+        "alpha": ALPHA,
+        "quantiles": QUANTILES,
+        "epochs": EPOCHS,
+        "hidden_size": HIDDEN_SIZE,
+        "batch_size": BATCH_SIZE,
+        "learning_rate": LEARNING_RATE,
+        "dropout": DROPOUT,
+        "weight_decay": WEIGHT_DECAY,
+        "scenarios": scenario_definitions(),
+        "methods": METHODS,
+    }
+    config_path = output_path / "experiment_config.json"
+    if config_path.exists():
+        old_config = json.loads(config_path.read_text())
+        if old_config != config:
+            raise RuntimeError(
+                "Existing output configuration differs from this run. "
+                "Use a new output_dir rather than mixing experiment designs."
+            )
+    else:
+        config_path.write_text(json.dumps(config, indent=2))
 
-    for scenario_config in scenarios:
-        label = scenario_config["scenario"]
-        print(f"\n=== {scenario_config['scenario_type']}: {label} ===", flush=True)
+    if raw_path.exists():
+        raw = pd.read_csv(raw_path)
+        if "implementation" not in raw.columns or not raw["implementation"].eq(IMPLEMENTATION).all():
+            raise RuntimeError(
+                f"{raw_path} does not contain only {IMPLEMENTATION} results. "
+                "Move it aside or choose a new output_dir."
+            )
+        completed = set(
+            raw[["scenario_type", "scenario", "repetition"]]
+            .drop_duplicates()
+            .itertuples(index=False, name=None)
+        )
+    else:
+        raw = pd.DataFrame()
+        completed = set()
+
+    expected = _expected_keys(n_repetitions)
+    unexpected = completed - expected
+    if unexpected:
+        raise RuntimeError(
+            f"Output contains repetitions outside this configuration: {sorted(unexpected)[:5]}"
+        )
+
+    for scenario_config in scenario_definitions():
+        scenario_type = scenario_config["scenario_type"]
+        scenario = scenario_config["scenario"]
+        print(f"\n=== {scenario_type}: {scenario} ===", flush=True)
+
         for repetition in range(n_repetitions):
+            key = (scenario_type, scenario, repetition)
+            if key in completed:
+                print(
+                    f"Repetition {repetition + 1}/{n_repetitions}: already saved; skipping",
+                    flush=True,
+                )
+                continue
+
             print(f"Repetition {repetition + 1}/{n_repetitions}", flush=True)
             rows = run_one_repetition(
                 repetition=repetition,
                 **scenario_config,
             )
-            all_rows.extend(rows)
-
-            # Save incrementally so completed runs are not lost if interrupted.
-            pd.DataFrame(all_rows).to_csv(
-                output_path / "synthetic_results_by_repetition.csv",
+            new_rows = pd.DataFrame(rows)
+            write_header = not raw_path.exists()
+            new_rows.to_csv(
+                raw_path,
+                mode="a",
+                header=write_header,
                 index=False,
             )
+            raw = pd.concat([raw, new_rows], ignore_index=True)
+            completed.add(key)
+            print(f"Saved completed repetition: {key}", flush=True)
 
-    raw = pd.DataFrame(all_rows)
-    raw.to_csv(output_path / "synthetic_results_by_repetition.csv", index=False)
+    # Final completeness and structure checks before summaries/plots.
+    raw = pd.read_csv(raw_path)
+    expected_row_count = n_repetitions * len(scenario_definitions()) * len(METHODS) * 2
+    if len(raw) != expected_row_count:
+        raise RuntimeError(
+            f"Expected {expected_row_count} method/group rows, found {len(raw)}."
+        )
+    if raw.duplicated(
+        ["scenario_type", "scenario", "repetition", "method", "group"]
+    ).any():
+        raise RuntimeError("Duplicate scenario/repetition/method/group rows found.")
+
+    expected_method_set = set(METHODS)
+    if set(raw["method"]) != expected_method_set:
+        raise RuntimeError("One or more expected methods are missing.")
+    if set(raw["group"]) != {0, 1}:
+        raise RuntimeError("Expected both groups 0 and 1 in the results.")
 
     summary = build_summary_table(raw)
-    summary.to_csv(output_path / "synthetic_table1_style_summary.csv", index=False)
-
+    summary.to_csv(
+        output_path / "synthetic_table1_style_summary.csv", index=False
+    )
     create_plots(raw, output_path)
+    print(f"\nCompleted rows: {len(raw)}", flush=True)
+    print(f"Summary rows: {len(summary)}", flush=True)
+    print(f"Outputs: {output_path.resolve()}", flush=True)
     return raw, summary
 
 
@@ -336,14 +535,16 @@ def build_summary_table(raw: pd.DataFrame) -> pd.DataFrame:
         ["scenario_type", "scenario", "method", "group"], dropna=False
     )
     agg = grouped.agg(
+        repetitions_observed=("repetition", "nunique"),
         mean_coverage=("coverage", "mean"),
         sd_coverage=("coverage", "std"),
         mean_finite_width=("finite_mean_width", "mean"),
         sd_finite_width=("finite_mean_width", "std"),
         mean_test_count=("n_test", "mean"),
         total_unbounded_intervals=("unbounded_interval_count", "sum"),
-        repetitions_with_unbounded=("unbounded_interval_count",
-                                    lambda s: int((s > 0).sum())),
+        repetitions_with_unbounded=(
+            "unbounded_interval_count", lambda s: int((s > 0).sum())
+        ),
     ).reset_index()
 
     wide = agg.pivot(
@@ -355,10 +556,11 @@ def build_summary_table(raw: pd.DataFrame) -> pd.DataFrame:
     ]
     wide = wide.reset_index()
 
-    # Per-repetition absolute group gap and deviation from the 90% target.
     gap_rows = raw.pivot_table(
         index=["scenario_type", "scenario", "repetition", "method"],
-        columns="group", values="coverage", aggfunc="mean"
+        columns="group",
+        values="coverage",
+        aggfunc="mean",
     ).reset_index()
     gap_rows["absolute_gap"] = (gap_rows[0] - gap_rows[1]).abs()
     gap_summary = gap_rows.groupby(
@@ -368,38 +570,31 @@ def build_summary_table(raw: pd.DataFrame) -> pd.DataFrame:
         sd_absolute_coverage_gap="std",
     ).reset_index()
     wide = wide.merge(
-        gap_summary, on=["scenario_type", "scenario", "method"], how="left"
+        gap_summary,
+        on=["scenario_type", "scenario", "method"],
+        how="left",
     )
     wide["absolute_coverage_gap_of_means"] = (
         wide["mean_coverage_A0"] - wide["mean_coverage_A1"]
     ).abs()
-    wide["coverage_deviation_A0"] = (
-        raw.assign(deviation=(raw["coverage"] - 0.90).abs())
-        .query("group == 0")
-        .groupby(["scenario_type", "scenario", "method"])["deviation"]
-        .mean().reindex(pd.MultiIndex.from_frame(
-            wide[["scenario_type", "scenario", "method"]]
-        )).to_numpy()
-    )
-    wide["coverage_deviation_A1"] = (
-        raw.assign(deviation=(raw["coverage"] - 0.90).abs())
-        .query("group == 1")
-        .groupby(["scenario_type", "scenario", "method"])["deviation"]
-        .mean().reindex(pd.MultiIndex.from_frame(
-            wide[["scenario_type", "scenario", "method"]]
-        )).to_numpy()
-    )
-    wide["overall_width_A0"] = np.where(
-        wide["total_unbounded_intervals_A0"] > 0,
-        np.inf, wide["mean_finite_width_A0"]
-    )
-    wide["overall_width_A1"] = np.where(
-        wide["total_unbounded_intervals_A1"] > 0,
-        np.inf, wide["mean_finite_width_A1"]
-    )
 
-    # Present coverage, variability, deviations, and gaps in percentage points
-    # to match the reporting convention used in the MEPS comparison table.
+    for group in (0, 1):
+        deviation = raw.loc[raw["group"] == group].assign(
+            deviation=lambda d: (d["coverage"] - (1 - ALPHA)).abs()
+        ).groupby(
+            ["scenario_type", "scenario", "method"]
+        )["deviation"].mean()
+        keys = pd.MultiIndex.from_frame(
+            wide[["scenario_type", "scenario", "method"]]
+        )
+        wide[f"coverage_deviation_A{group}"] = deviation.reindex(keys).to_numpy()
+        wide[f"overall_width_A{group}"] = np.where(
+            wide[f"total_unbounded_intervals_A{group}"] > 0,
+            np.inf,
+            wide[f"mean_finite_width_A{group}"],
+        )
+
+    # Coverage and coverage-gap quantities are reported in percentage points.
     for column in (
         "mean_coverage_A0", "sd_coverage_A0",
         "mean_coverage_A1", "sd_coverage_A1",
@@ -432,34 +627,33 @@ def create_plots(raw: pd.DataFrame, output_path: Path) -> None:
             for group in (0, 1):
                 g = subset[subset["group"] == group]
                 stats = g.groupby("method")[metric].mean().reindex(METHODS)
-                ax.plot(METHODS, stats.values, marker="o", label=f"Group A={group}")
+                ax.plot(
+                    METHODS, stats.values, marker="o",
+                    label=f"Group A={group}",
+                )
             ax.set_title(f"{title}: {scenario}")
-            ax.set_ylabel("Coverage" if metric == "mean_coverage" else "Width")
+            ax.set_ylabel("Coverage" if metric == "coverage" else "Width")
             ax.set_xlabel("Method")
             if ylim:
                 ax.set_ylim(*ylim)
-                ax.axhline(0.90, linestyle="--", linewidth=1)
+                ax.axhline(1 - ALPHA, linestyle="--", linewidth=1)
             ax.tick_params(axis="x", rotation=25)
             ax.legend()
             fig.tight_layout()
             fig.savefig(output_path / f"{scenario}_{suffix}.png", dpi=160)
             plt.close(fig)
 
-        gap = (
-            subset.pivot_table(
-                index="repetition", columns=["method", "group"],
-                values="coverage", aggfunc="mean"
-            )
+        gap = subset.pivot_table(
+            index="repetition",
+            columns=["method", "group"],
+            values="coverage",
+            aggfunc="mean",
         )
-        gaps = {}
+        fig, ax = plt.subplots(figsize=(11, 6))
         for method in METHODS:
             if (method, 0) in gap.columns and (method, 1) in gap.columns:
-                gaps[method] = (
-                    gap[(method, 0)] - gap[(method, 1)]
-                ).abs()
-        fig, ax = plt.subplots(figsize=(11, 6))
-        for method, values in gaps.items():
-            ax.plot(values.index, values.values, alpha=0.7, label=method)
+                values = (gap[(method, 0)] - gap[(method, 1)]).abs()
+                ax.plot(values.index, values.values, alpha=0.7, label=method)
         ax.set_title(f"Absolute group coverage gap across repetitions: {scenario}")
         ax.set_xlabel("Repetition")
         ax.set_ylabel("Absolute coverage gap")

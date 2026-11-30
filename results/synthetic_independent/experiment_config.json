@@ -1,0 +1,70 @@
+{
+  "implementation": "independent_asymmetric_two_tail_v1",
+  "n_samples": 15656,
+  "n_predictors": 5,
+  "n_repetitions": 40,
+  "test_size": 0.2,
+  "alpha": 0.1,
+  "quantiles": [
+    0.05,
+    0.95
+  ],
+  "epochs": 1000,
+  "hidden_size": 64,
+  "batch_size": 64,
+  "learning_rate": 0.0005,
+  "dropout": 0.1,
+  "weight_decay": 1e-06,
+  "scenarios": [
+    {
+      "scenario_type": "group_imbalance",
+      "scenario": "group1_50pct",
+      "group_1_proportion": 0.5,
+      "sigma_0": 1.0,
+      "sigma_1": 1.0
+    },
+    {
+      "scenario_type": "group_imbalance",
+      "scenario": "group1_80pct",
+      "group_1_proportion": 0.8,
+      "sigma_0": 1.0,
+      "sigma_1": 1.0
+    },
+    {
+      "scenario_type": "group_imbalance",
+      "scenario": "group1_95pct",
+      "group_1_proportion": 0.95,
+      "sigma_0": 1.0,
+      "sigma_1": 1.0
+    },
+    {
+      "scenario_type": "group_dependent_noise",
+      "scenario": "sigma0_1_sigma1_1",
+      "group_1_proportion": 0.5,
+      "sigma_0": 1.0,
+      "sigma_1": 1.0
+    },
+    {
+      "scenario_type": "group_dependent_noise",
+      "scenario": "sigma0_1_sigma1_2",
+      "group_1_proportion": 0.5,
+      "sigma_0": 1.0,
+      "sigma_1": 2.0
+    },
+    {
+      "scenario_type": "group_dependent_noise",
+      "scenario": "sigma0_1_sigma1_3",
+      "group_1_proportion": 0.5,
+      "sigma_0": 1.0,
+      "sigma_1": 3.0
+    }
+  ],
+  "methods": [
+    "Marginal CP",
+    "Conditional CP (joint)",
+    "Conditional CP (groupwise)",
+    "Marginal CQR",
+    "Conditional CQR (joint)",
+    "Conditional CQR (groupwise)"
+  ]
+}
