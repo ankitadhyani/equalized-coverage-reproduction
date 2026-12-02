@@ -1,84 +1,297 @@
-# Reliable Predictive Inference
 
-An important factor to guarantee a responsible use of data-driven recommendation systems is that we should be able to communicate their uncertainty to decision makers. This can be accomplished by constructing prediction intervals, which provide an intuitive measure of the limits of predictive performance.
+# With Malice Toward None: Assessing Uncertainty via Equalized Coverage
 
-This package contains a Python implementation of Conformalized quantile regression (CQR) [1] methodology for constructing marginal distribusion-free prediction intervals. It also implements the equalized coverage framework [2] that builds valid group-conditional prediction intervals.
+## Project Overview
 
-# Conformalized Quantile Regression [1]
+This project reproduces, independently validates, and extends the conformal prediction methods presented in Romano et al. (2020), *With Malice Toward None: Assessing Uncertainty via Equalized Coverage*.
 
-CQR is a technique for constructing prediction intervals that attain valid coverage in finite samples, without making distributional assumptions. It combines the statistical efficiency of quantile regression with the distribution-free coverage guarantee of conformal prediction. On one hand, CQR is flexible in that it can wrap around any algorithm for quantile regression, including random forests and deep neural networks. On the other hand, a key strength of CQR is its rigorous control of the miscoverage rate, independent of the underlying regression algorithm.
+The objective is to investigate whether prediction intervals achieve reliable coverage across demographic groups, rather than only across the overall population.
 
-[1] Yaniv Romano, Evan Patterson, and Emmanuel J. Candes, [“Conformalized quantile regression.”](https://arxiv.org/abs/1905.03222) 2019.
+- **Course:** Statistical Learning for Data Science
+- **Program:** MS in Data Science, Rutgers University
+- **Semester:** Fall 2026
 
-# Equalized Coverage [2]
+## 1. Project Objectives
 
-To support equitable treatment, the equalized coverage methodology forces the construction of the prediction intervals to be unbiased in the sense that their coverage must be equal across all protected groups of interest. Similar to CQR and conformal inference, equalized coverage offers rigorous distribution-free guarantees that hold in finite samples. This methodology can also be viewed as a wrapper around any predictive algorithm.
+The project consists of three integrated stages:
 
-[2] Y. Romano, R. F. Barber, C. Sabbatti and E. J. Candès, [“With malice towards none: Assessing uncertainty via equalized coverage.”](https://statweb.stanford.edu/~candes/papers/EqualizedCoverage.pdf) 2019.
+1. **Baseline / Author Implementation:** Reproduce Table 1 of the original paper using the MEPS 2016 dataset and the authors' implementation.
+2. **Independent Calibration and Validation:** Independently implement and validate the conformal calibration and prediction-interval construction procedures.
+3. **Synthetic Extension:** Evaluate the independent calibration implementation under controlled group imbalance and group-dependent noise.
 
-## Getting Started
+## 2. Methods Evaluated
 
-This package is self-contained and implemented in python.
+All six method configurations are evaluated at a nominal coverage level of 90%:
 
-Part of the code is a taken from the nonconformist package available at https://github.com/donlnz/nonconformist. One may refer to the nonconformist repository to view other applications of conformal prediction.  
+| Method | Model Training | Calibration |
+|---|---|---|
+| Marginal CP | Joint | Pooled |
+| Conditional CP (joint) | Joint | Group-specific |
+| Conditional CP (groupwise) | Group-specific | Group-specific |
+| Marginal CQR | Joint | Pooled |
+| Conditional CQR (joint) | Joint | Group-specific |
+| Conditional CQR (groupwise) | Group-specific | Group-specific |
 
-### Prerequisites
+CP uses point predictions, while CQR uses estimated lower and upper conditional quantiles.
 
-* python
-* numpy
-* scipy
-* scikit-learn
-* scikit-garden
-* pytorch
-* pandas
+The independent calibration module implements asymmetric two-tail conformal corrections with finite-sample quantile adjustment.
 
-### Installing
+## 3. Baseline Reproduction
 
-The development version is available here on github:
-```bash
-git clone https://github.com/yromano/cqr.git
+The original experiments were reproduced using the MEPS 2016 (Panel 21) dataset.
+
+- Observations: 15,656
+- Features: 139
+- Demographic groups: Non-White and White
+- Random seeds: 40 (0–39)
+- Development/test split: 80% / 20%
+- Target coverage: 90%
+
+### Key Findings
+
+- Maximum absolute coverage discrepancy from the published results: approximately 0.245 percentage points.
+- Maximum absolute average interval-width discrepancy: approximately 0.018.
+- Marginal CP achieved 92.05% coverage for the Non-White group and 87.06% for the White group.
+- Group-conditional methods brought both groups close to the nominal 90% coverage level.
+- Joint model training produced shorter average intervals than groupwise training for the corresponding conditional methods.
+
+Detailed documentation: [REPRODUCTION.md](REPRODUCTION.md)
+
+## 4. Independent Calibration and Validation
+
+An independent calibration module was developed to implement:
+
+- Lower-tail and upper-tail conformity scores.
+- Finite-sample conformal quantile selection.
+- Marginal and group-conditional calibration.
+- Prediction-interval construction.
+- Handling of negative corrections and small calibration samples.
+- Input validation and preservation of observation ordering.
+
+The authors' neural-network training routines are reused. The independent implementation focuses on calibration and interval construction rather than model training.
+
+Validation against the reference implementation on MEPS produced a maximum absolute endpoint difference of approximately 7.15e-7.
+
+The independent implementation returns infinite corrections when the required conformal rank exceeds the calibration sample size. This differs from the authors' asymmetric implementation, which clips the rank to the largest available score.
+
+Detailed documentation: [CALIBRATION_METHODS.md](independent_calibration/CALIBRATION_METHODS.md)
+
+## 5. Synthetic Extension
+
+The synthetic experiments use the independently implemented calibration module together with the authors' model-training routines.
+
+### Experimental Design
+
+| Parameter | Value |
+|---|---|
+| Observations per repetition | 15,656 |
+| Predictors | 5 plus group indicator |
+| Random repetitions | 40 |
+| Proper training / calibration / testing | Approximately 40% / 40% / 20% |
+| Target coverage | 90% |
+| Quantile levels | 0.05 and 0.95 |
+| Method configurations | 6 |
+| Experimental scenarios | 6 |
+
+### Experimental Scenarios
+
+| Experiment | Group A=0 / A=1 | Noise SD (A=0, A=1) |
+|---|---|---|
+| Group imbalance | 50% / 50% | (1, 1) |
+| Group imbalance | 20% / 80% | (1, 1) |
+| Group imbalance | 5% / 95% | (1, 1) |
+| Group-dependent noise | 50% / 50% | (1, 1) |
+| Group-dependent noise | 50% / 50% | (1, 2) |
+| Group-dependent noise | 50% / 50% | (1, 3) |
+
+The balanced, equal-noise configuration serves as the common reference scenario for both experiments.
+
+### Key Findings
+
+Under severe group imbalance (5% / 95%):
+
+| Method | Coverage A=0 | Coverage A=1 |
+|---|---:|---:|
+| Marginal CQR | 85.84% | 90.06% |
+| Conditional CQR (joint) | 90.41% | 90.05% |
+
+Under severe group-dependent noise (1, 3):
+
+| Method | Coverage A=0 | Coverage A=1 |
+|---|---:|---:|
+| Marginal CP | 99.84% | 80.50% |
+| Conditional CP (joint) | 89.98% | 90.21% |
+
+Across the six scenarios, group-conditional methods achieved mean group coverage between approximately 89.73% and 90.53%.
+
+The results demonstrate that:
+
+- Marginal coverage can conceal substantial subgroup undercoverage.
+- Group-conditional calibration improves coverage balance.
+- Minority-group coverage exhibits greater variability under severe imbalance.
+- Joint training can improve interval efficiency relative to groupwise training.
+- Equalized coverage does not require equal prediction-interval widths.
+
+Detailed documentation: [SYNTHETIC_EXPERIMENTS.md](SYNTHETIC_EXPERIMENTS.md)
+
+## 6. Repository Structure
+
+```text
+.
+├── README.md
+├── AUTHORS_README.md
+├── REPRODUCTION.md
+├── SYNTHETIC_EXPERIMENTS.md
+├── requirements.txt
+├── datasets/
+├── get_meps_data/
+├── independent_calibration/
+│   ├── calibration.py
+│   └── CALIBRATION_METHODS.md
+├── reproducible_experiments/
+│   ├── all_equalized_coverage_experiments.py
+│   └── synthetic_simulation.py
+├── results/
+│   ├── results.csv
+│   ├── reproduction/
+│   ├── synthetic/
+│   └── synthetic_independent/
+└── tests/
+    ├── test_calibration.py
+    └── test_synthetic_simulation.py
 ```
 
-## Usage
+The repository also retains the authors' original modeling and conformal prediction components.
 
-### CQR
 
-Please refer to [cqr_real_data_example.ipynb](cqr_real_data_example.ipynb) for basic usage. Comparisons to competitive methods and additional usage examples of this package can be found in [cqr_synthetic_data_example_1.ipynb](cqr_synthetic_data_example_1.ipynb) and [cqr_synthetic_data_example_2.ipynb](cqr_synthetic_data_example_2.ipynb).
+## 7. Environment and Execution
 
-### Equalized Coverage
+The baseline reproduction was executed using Python 3.11 with compatibility adjustments to the authors' implementation.
 
-The notebook [detect_prediction_bias_example.ipynb](detect_prediction_bias_example.ipynb) performs simple data analysis for MEPS 21 data set and detects bias in the prediction. The notebook [equalized_coverage_example.ipynb](equalized_coverage_example.ipynb) illustrates how to run the methods proposed in [2] and construct prediction intervals with equal coverage across groups.
+### Environment Setup
 
-## Reproducible Research
+Create and activate a virtual environment from the repository root:
 
-The code available under /reproducible_experiments/ in the repository replicates the experimental results in [1] and [2].
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+```
 
-### Publicly Available Datasets
+Install the required project dependencies:
 
-* [Blog](https://archive.ics.uci.edu/ml/datasets/BlogFeedback): BlogFeedback data set.
+```bash
+python -m pip install -r requirements.txt
+```
 
-* [Bio](https://archive.ics.uci.edu/ml/datasets/Physicochemical+Properties+of+Protein+Tertiary+Structure): Physicochemical  properties  of  protein  tertiary  structure  data  set.
+The dependency file is scoped to the three project components:
 
-* [Bike](https://archive.ics.uci.edu/ml/datasets/bike+sharing+dataset): Bike  sharing  dataset  data  set.
+- Baseline reproduction of Table 1 on MEPS 2016.
+- Independent conformal calibration and validation.
+- Synthetic extension using independent calibration.
 
-* [Community](http://archive.ics.uci.edu/ml/datasets/communities+and+crime): Communities   and   crime   data   set.
+The repository includes the authors' modified `nonconformist` implementation, so a separate installation is not required.
 
-* [STAR](https://www.rdocumentation.org/packages/AER/versions/1.2-6/topics/STAR): C.M. Achilles, Helen Pate Bain, Fred Bellott, Jayne Boyd-Zaharias, Jeremy Finn, John Folger, John Johnston, and Elizabeth Word. Tennessee’s Student Teacher Achievement Ratio (STAR) project, 2008.
+Dependencies for unrelated historical experiments, including quantile random forest methods, are outside the scope of this project.
 
-* [Concrete](http://archive.ics.uci.edu/ml/datasets/concrete+compressive+strength): Concrete compressive strength data set.
+R is additionally required if downloading the original MEPS data using the authors' data acquisition script.
 
-* [Facebook Variant 1 and Variant 2](https://archive.ics.uci.edu/ml/datasets/Facebook+Comment+Volume+Dataset): Facebook  comment  volume  data  set.
+The Python package versions are based on the environment used for development and testing. Installation in a fresh environment has not been independently validated.
 
-### Data subject to copyright/usage rules
+Refer to [AUTHORS_README.md](AUTHORS_README.md) and [REPRODUCTION.md](REPRODUCTION.md) for additional environment and dataset preparation details.
 
-The Medical Expenditure Panel Survey (MPES) data can be downloaded using the code in the folder /get_meps_data/ under this repository. It is based on [this explanation](https://github.com/yromano/cqr/blob/master/get_meps_data/README.md) (code provided by [IBM's AIF360](https://github.com/IBM/AIF360)).
+### Baseline Reproduction
 
-* [MEPS_19](https://meps.ahrq.gov/mepsweb/data_stats/download_data_files_detail.jsp?cboPufNumber=HC-181): Medical expenditure panel survey,  panel 19.
+From the repository root:
 
-* [MEPS_20](https://meps.ahrq.gov/mepsweb/data_stats/download_data_files_detail.jsp?cboPufNumber=HC-181): Medical expenditure panel survey,  panel 20.
+```bash
+python -u -m reproducible_experiments.all_equalized_coverage_experiments
+```
 
-* [MEPS_21](https://meps.ahrq.gov/mepsweb/data_stats/download_data_files_detail.jsp?cboPufNumber=HC-192): Medical expenditure panel survey,  panel 21.
+This command may append records to the existing results file. The completed results are already provided, so rerunning is not required for reviewing the reproduction.
 
-## License
+### Independent Calibration
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+Run the calibration tests:
+
+```bash
+python -m pytest tests/test_calibration.py -v
+```
+
+### Synthetic Experiments
+
+```bash
+python -m reproducible_experiments.synthetic_simulation
+```
+
+The simulation runner skips previously completed repetitions but regenerates summary tables and figures.
+
+The final synthetic results use the independent calibration implementation and are stored in `results/synthetic_independent/`.
+
+Refer to [SYNTHETIC_EXPERIMENTS.md](SYNTHETIC_EXPERIMENTS.md) for the experimental methodology, configuration, results, and limitations.
+
+**Important:** Run experiments in a separate working copy when preserving the committed results. The saved outputs are sufficient for reviewing the completed experiments.
+
+
+## 8. Results and Reproducibility
+
+| Location | Description |
+|---|---|
+| `results/results.csv` | Complete baseline experiment results |
+| `results/reproduction/` | Published-versus-reproduced comparisons and independent calibration validation |
+| `results/synthetic/` | Earlier synthetic experiments using the authors' calibration implementation |
+| `results/synthetic_independent/` | Final synthetic experiments using independent calibration |
+
+The final independent synthetic results contain:
+
+- 240 scenario–repetition combinations.
+- 2,880 group-level result records.
+- 36 scenario–method summary rows.
+- 18 visualization files.
+- A saved experimental configuration.
+
+The `results/synthetic_independent/` directory is the primary source for the final synthetic extension findings.
+
+## 9. Testing and Validation
+
+Run the complete test suite from the repository root:
+
+```bash
+python -m pytest -q
+```
+
+At the experimental code-freeze commit `22d2f9b`, the local test suite reported:
+
+```text
+42 passed, 2 warnings
+```
+
+The tests cover calibration calculations, finite-sample behavior, interval construction, input validation, synthetic-data generation, data splitting, and selected saved-summary consistency checks.
+
+The two warnings were non-blocking dependency deprecation warnings.
+
+## 10. Limitations
+
+- The conformal coverage guarantee depends on appropriate exchangeability assumptions and separation of model fitting from calibration.
+- Group-conditional coverage does not imply coverage conditional on every individual predictor value.
+- Empirical coverage can vary across repetitions, especially for small minority groups.
+- The synthetic experiments investigate controlled imbalance and noise settings rather than every possible real-world distribution.
+- Comparisons are descriptive; formal significance testing was not performed.
+- Saved-result consistency and integration were checked, but the complete final synthetic experiments were not independently retrained during final validation.
+- Passing unit and integration tests does not establish universal statistical validity.
+
+## 11. Conclusion
+
+The project reproduces the principal findings of the original paper, independently implements and validates its calibration methodology, and extends the analysis to controlled synthetic settings.
+
+The results demonstrate the importance of evaluating uncertainty at the subgroup level. Group-conditional conformal calibration provides a practical approach to improving coverage fairness while accounting for differences in uncertainty across groups.
+
+
+## 12. Reference and Acknowledgments
+
+Romano, Y., Barber, R. F., Sabatti, C., & Candès, E. (2020). *With Malice Toward None: Assessing Uncertainty via Equalized Coverage.* Harvard Data Science Review, 2(2).
+
+Original implementation: https://github.com/yromano/cqr
+
+This project builds upon the authors' publicly available implementation. Their original documentation is preserved in [AUTHORS_README.md](AUTHORS_README.md).
+
+Our contributions consist of the baseline reproduction, independent calibration and validation, synthetic extension, and associated analysis and testing.

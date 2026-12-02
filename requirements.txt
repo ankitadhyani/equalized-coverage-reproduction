@@ -1,0 +1,23 @@
+
+# Statistical Learning for Data Science
+# Equalized Coverage: Reproduction, Calibration and Synthetic Extension
+# Python 3.11
+
+# Numerical computing and data processing
+numpy==1.26.4
+pandas==1.5.3
+scipy==1.17.1
+
+# Machine learning and neural networks
+scikit-learn==1.3.2
+torch==2.2.2
+
+# Visualization
+matplotlib==3.11.2
+
+# Notebook support
+ipykernel==7.4.0
+nbformat==5.11.1
+
+# Testing
+pytest==9.2.0
